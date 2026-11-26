@@ -130,8 +130,10 @@ temperature side is effectively unavailable:
   per-core temperature source, and server boards usually have no ACPI
   thermal zones either (the BMC owns those sensors). Workarounds, in order
   of preference:
-  1. **`xenpm get-core-temp`** — newer Xen versions can read core and
-     package temperatures through the hypervisor itself.
+  1. **`xenpm get-core-temp`** — Xen 4.21 and later can read per-core and
+     package temperatures through the hypervisor itself. Not available in
+     Xen 4.20 or earlier (XCP-ng has it backported since 8.3); on older
+     Xen you would have to backport the patch series and rebuild Xen.
   2. **BMC/IPMI sensors** — with `ipmi_si` loaded, dom0 gets hwmon inputs
      labelled like `CPU1 Temp` / `CPU2 Temp`; moosacpu understands these
      labels and shows the right package temperature for each CPU (matched
