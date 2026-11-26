@@ -92,6 +92,7 @@ extern "C" {
     fn poll(fds: *mut PollFd, nfds: u64, timeout: CInt) -> CInt;
     fn read(fd: CInt, buf: *mut std::ffi::c_void, count: usize) -> isize;
     fn signal(signum: CInt, handler: usize) -> usize;
+    fn geteuid() -> u32;
 }
 
 // ------------------------------------------------------------ signals ------
@@ -632,14 +633,43 @@ fn read_u64(path: &str) -> Option<u64> {
 }
 
 // Live thermal/power throttle status of one core from IA32_THERM_STATUS
-// (MSR 0x19C), read straight from /dev/cpu/N/msr. Needs root + the `msr`
-// kernel module; falls back to sysfs counters otherwise.
+// (MSR 0x19C), read straight from /dev/cpu/N/msr. Needs the `msr` kernel
+// module (see ensure_msr_module below); falls back to sysfs counters
+// otherwise.
 fn read_msr_thermal(cpu: usize) -> Option<u64> {
     use std::os::unix::fs::FileExt;
     let f = fs::File::open(format!("/dev/cpu/{cpu}/msr")).ok()?;
     let mut buf = [0u8; 8];
     f.read_at(&mut buf, 0x19C).ok()?;
     Some(u64::from_le_bytes(buf))
+}
+
+// Best-effort attempt to make the `msr` module available, so the live
+// per-core throttle status works. Only tried as root; every failure is
+// ignored silently (the display then falls back to the sysfs counters).
+#[cfg(target_arch = "x86_64")]
+fn ensure_msr_module() {
+    // Already readable? Nothing to do.
+    for cpu in 0..2 {
+        if fs::File::open(format!("/dev/cpu/{cpu}/msr")).is_ok() {
+            return;
+        }
+    }
+    if unsafe { geteuid() } != 0 {
+        return; // modprobe would only fail as a normal user
+    }
+    for candidate in ["/usr/sbin/modprobe", "/sbin/modprobe", "modprobe"] {
+        let ok = std::process::Command::new(candidate)
+            .arg("msr")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|st| st.success())
+            .unwrap_or(false);
+        if ok {
+            break;
+        }
+    }
 }
 
 // RAPL package zones: (zone index, PL1 power limit in watts if readable).
@@ -1205,6 +1235,10 @@ fn main() {
     }
 
     let orig_termios = enable_raw_mode();
+
+    // Live per-core throttle status needs the msr module; load it if we can.
+    #[cfg(target_arch = "x86_64")]
+    ensure_msr_module();
 
     if !pin_to_cpu(dcpu) {
         eprintln!("moosacpu: warning: could not pin display thread to CPU {dcpu}");

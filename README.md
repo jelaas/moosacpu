@@ -39,13 +39,14 @@ against **musl libc** so the binary runs on any Linux machine.
 * **Power and throttling indicators.** Package power draw is computed from
   the RAPL energy counters (`/sys/class/powercap/intel-rapl`) and shown
   with the PL1 power limit, per package. Throttling reasons are read per
-  CPU from `IA32_THERM_STATUS` (MSR 0x19C via `/dev/cpu/N/msr`; needs root
-  and the `msr` kernel module) and shown in the grid as **T** thermal,
-  **P** power limit, **I** current limit, **X** cross-domain, with a
-  summary line of how many CPUs throttle for which reason. Without MSR
-  access, the `thermal_throttle` sysfs event counters are used instead
-  (**!** marks CPUs with throttle events, `thermal×N` / `power×N` counts
-  them by reason).
+  CPU from `IA32_THERM_STATUS` (MSR 0x19C via `/dev/cpu/N/msr`) and shown
+  in the grid as **T** thermal, **P** power limit, **I** current limit,
+  **X** cross-domain, with a summary line of how many CPUs throttle for
+  which reason. When run as root the program loads the `msr` module
+  itself (`modprobe msr`, ignored if it fails); without MSR access, the
+  `thermal_throttle` sysfs event counters are used instead (**!** marks
+  CPUs with throttle events, `thermal×N` / `power×N` counts them by
+  reason).
 
 ```
 moosacpu   cpus:16   load:ON   burning:15   display on CPU15*   tmax:100°C
@@ -131,9 +132,10 @@ as a normal user.
   behaviour apart from real thermal/power throttling, compare runs with
   `--isa scalar`, `--isa avx2` and `--isa avx512` (or press `i` to cycle),
   and watch the temperatures and the new power/throttle indicators.
-* For live per-core throttle reasons, run as root with the MSR interface
-  available (`modprobe msr`); otherwise the sysfs event counters are used
-  and `!` marks CPUs with recent throttle events.
+* For live per-core throttle reasons, run as root — the program then loads
+  the `msr` module itself; otherwise (or if the module cannot be loaded)
+  the sysfs event counters are used and `!` marks CPUs with recent
+  throttle events.
 * Offline CPUs are shown dimmed and are skipped by the load test.
 * On machines that expose only a package temperature sensor, every CPU
   shows the same package temperature.
