@@ -132,14 +132,25 @@ fn read_f64(path: &str) -> Option<f64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-// Xen domU (and some other guests) expose no cpufreq sysfs, but /proc/cpuinfo
-// still reports the nominal "cpu MHz" per processor. Use it as a fallback so
-// the grid shows a speed instead of "--". Note: this value is static in a
-// guest, so the "below max clock" (red) indicator cannot work there.
-fn cpuinfo_ghz() -> HashMap<usize, f64> {
-    let mut map = HashMap::new();
+// Xen domU (and other guests) expose no cpufreq sysfs, but /proc/cpuinfo
+// still reports the nominal "cpu MHz" and "physical id" per processor. Use
+// them as a fallback so the grid shows a speed instead of "--", and so
+// package-level temperatures (e.g. IPMI "CPU1 Temp") can be shown for the
+// CPUs of the right socket on multi-package machines. Note: the MHz value
+// is static in a guest, so the "below max clock" (red) indicator cannot
+// work there.
+struct Cpuinfo {
+    ghz: HashMap<usize, f64>,   // cpu -> nominal GHz (from "cpu MHz")
+    pkg: HashMap<usize, usize>, // cpu -> package index (from "physical id")
+}
+
+fn read_cpuinfo() -> Cpuinfo {
+    let mut info = Cpuinfo {
+        ghz: HashMap::new(),
+        pkg: HashMap::new(),
+    };
     let Ok(text) = fs::read_to_string("/proc/cpuinfo") else {
-        return map;
+        return info;
     };
     let mut current: Option<usize> = None;
     for line in text.lines() {
@@ -149,11 +160,19 @@ fn cpuinfo_ghz() -> HashMap<usize, f64> {
         } else if let Some(rest) = line.strip_prefix("cpu MHz") {
             let mhz = rest.split(':').nth(1).and_then(|v| v.trim().parse::<f64>().ok());
             if let (Some(cpu), Some(mhz)) = (current, mhz) {
-                map.insert(cpu, mhz / 1000.0);
+                info.ghz.insert(cpu, mhz / 1000.0);
+            }
+        } else if let Some(rest) = line.strip_prefix("physical id") {
+            let pkg = rest
+                .split(':')
+                .nth(1)
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            if let (Some(cpu), Some(pkg)) = (current, pkg) {
+                info.pkg.insert(cpu, pkg);
             }
         }
     }
-    map
+    info
 }
 
 // ------------------------------------------------------------- pinning -----
@@ -171,20 +190,37 @@ fn pin_to_cpu(cpu: usize) -> bool {
 #[derive(Default)]
 struct Sensors {
     core: HashMap<usize, f64>, // per-core temperature (°C)
-    pkg: Vec<f64>,             // package temperature(s) (°C)
+    pkg: HashMap<usize, f64>,  // per-package temperature (°C), keyed by package index
     max: Option<f64>,          // discovered critical / max temperature (°C)
 }
 
 impl Sensors {
-    fn temp_of(&self, cpu: usize) -> Option<f64> {
-        self.core
-            .get(&cpu)
-            .copied()
-            .or_else(|| self.pkg.first().copied())
+    // Per-core temperature if available; otherwise the temperature of the
+    // package this CPU belongs to (from /proc/cpuinfo "physical id"); as a
+    // last resort, a single package sensor is shown for every CPU.
+    fn temp_of(&self, cpu: usize, pkg: Option<usize>) -> Option<f64> {
+        self.core.get(&cpu).copied().or_else(|| {
+            pkg.and_then(|p| self.pkg.get(&p).copied())
+                .or_else(|| {
+                    if self.pkg.len() == 1 {
+                        self.pkg.values().next().copied()
+                    } else {
+                        None
+                    }
+                })
+        })
     }
 
-    fn tmax(&self) -> f64 {
-        self.max.unwrap_or(100.0)
+    fn has_temps(&self) -> bool {
+        !self.core.is_empty() || !self.pkg.is_empty()
+    }
+
+    fn tmax(&self) -> Option<f64> {
+        if self.has_temps() {
+            Some(self.max.unwrap_or(100.0))
+        } else {
+            None
+        }
     }
 }
 
@@ -197,6 +233,38 @@ fn parse_core_label(label: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+// Package-level temperature labels come in several flavours:
+//   "Package id 0" (coretemp) -> package 0
+//   "CPU1 Temp" (ipmi_si/BMC) -> package 0 (CPU numbers are 1-based)
+//   "Tctl" / "Tdie" / "CCD..." (AMD) -> a sequential anonymous index
+fn parse_pkg_label(label: &str, anon: &mut usize) -> Option<usize> {
+    let l = label.trim().to_lowercase();
+    if let Some(rest) = l.strip_prefix("package") {
+        // "package id 0"
+        return rest
+            .split_whitespace()
+            .last()
+            .and_then(|v| v.parse().ok());
+    }
+    if let Some(rest) = l.strip_prefix("cpu") {
+        // "cpu1 temp", "cpu 2 temp", ...
+        let digits: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(n) = digits.parse::<usize>() {
+            return Some(n.saturating_sub(1));
+        }
+    }
+    if l.contains("tctl") || l.contains("tdie") || l.contains("ccd") {
+        let i = *anon;
+        *anon += 1;
+        return Some(i);
+    }
+    None
 }
 
 fn collect_sensors() -> Sensors {
@@ -242,16 +310,12 @@ fn collect_sensors() -> Sensors {
                 }
             }
 
+            let mut anon_pkg = 0usize;
             for (_, label, v) in labeled {
-                let ll = label.to_lowercase();
                 if let Some(cpu) = parse_core_label(&label) {
                     s.core.entry(cpu).or_insert(v);
-                } else if ll.contains("package")
-                    || ll.contains("tctl")
-                    || ll.contains("tdie")
-                    || ll.contains("ccd")
-                {
-                    s.pkg.push(v);
+                } else if let Some(p) = parse_pkg_label(&label, &mut anon_pkg) {
+                    s.pkg.entry(p).or_insert(v);
                 }
             }
 
@@ -263,7 +327,7 @@ fn collect_sensors() -> Sensors {
             {
                 for (idx, v) in unlabeled {
                     if idx == 1 {
-                        s.pkg.push(v);
+                        s.pkg.entry(0).or_insert(v);
                     } else if idx >= 2 {
                         s.core.entry(idx - 2).or_insert(v);
                     }
@@ -274,6 +338,7 @@ fn collect_sensors() -> Sensors {
 
     // Thermal zones: fallback source and critical trip points.
     if let Ok(dir) = fs::read_dir("/sys/class/thermal") {
+        let mut anon_zone = 0usize;
         for zone in dir.flatten() {
             let base = zone.path();
             let ztype = fs::read_to_string(base.join("type")).unwrap_or_default();
@@ -285,7 +350,14 @@ fn collect_sensors() -> Sensors {
                 || ztype.contains("x86")
             {
                 if let Some(v) = read_f64(base.join("temp").to_str().unwrap_or_default()) {
-                    s.pkg.push(v / 1000.0);
+                    let v = v / 1000.0;
+                    if ztype.contains("pkg") {
+                        s.pkg.entry(0).or_insert(v);
+                    } else {
+                        let i = anon_zone;
+                        anon_zone += 1;
+                        s.pkg.entry(i).or_insert(v);
+                    }
                 }
             }
             if let Ok(files) = fs::read_dir(&base) {
@@ -556,7 +628,7 @@ fn pad_to(s: &str, width: usize) -> String {
     out
 }
 
-fn cell_lines(cell: &Cell, tmax: f64) -> (String, String) {
+fn cell_lines(cell: &Cell, tmax: Option<f64>) -> (String, String) {
     let mut l1 = format!(
         "{BOLD}CPU{:>2}{}{RESET} ",
         cell.cpu,
@@ -573,7 +645,7 @@ fn cell_lines(cell: &Cell, tmax: f64) -> (String, String) {
         }
         match cell.temp {
             Some(t) => {
-                let c = temp_color(t, tmax);
+                let c = temp_color(t, tmax.unwrap_or(100.0));
                 let tr = match cell.trend {
                     '+' => format!("{RED}+{RESET}"),
                     '-' => format!("{CYAN}-{RESET}"),
@@ -611,16 +683,21 @@ fn render(
     running: bool,
     burning: usize,
     dcpu: usize,
-    tmax: f64,
+    tmax: Option<f64>,
 ) {
     let width = term_width();
     let ncols = (width / CELL_W).clamp(1, 8);
     let nrows = cells.len().div_ceil(ncols);
 
+    let tmax_s = match tmax {
+        Some(t) => format!("tmax:{t:.0}°C"),
+        None => format!("{DIM}tmax:n/a (no CPU temp sensors){RESET}"),
+    };
+
     let mut s = String::new();
     s.push_str("\x1b[H");
     s.push_str(&format!(
-        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   tmax:{tmax:.0}°C\n",
+        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   {tmax_s}\n",
         cells.len(),
         if running {
             format!("{RED}ON")
@@ -861,18 +938,18 @@ fn main() {
         let tmax = sensors.tmax();
 
         let mut cells: Vec<Cell> = Vec::with_capacity(cpus.len());
-        let cpuinfo = cpuinfo_ghz();
+        let cpuinfo = read_cpuinfo();
         for &cpu in &cpus {
             let online = cpu_online(cpu);
             let base = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq");
             let speed = read_f64(&format!("{base}/scaling_cur_freq"))
                 .or_else(|| read_f64(&format!("{base}/cpuinfo_cur_freq")))
                 .map(|khz| khz / 1_000_000.0)
-                .or_else(|| cpuinfo.get(&cpu).copied());
+                .or_else(|| cpuinfo.ghz.get(&cpu).copied());
             let max_speed = read_f64(&format!("{base}/cpuinfo_max_freq"))
                 .or_else(|| read_f64(&format!("{base}/scaling_max_freq")))
                 .map(|khz| khz / 1_000_000.0);
-            let temp = sensors.temp_of(cpu);
+            let temp = sensors.temp_of(cpu, cpuinfo.pkg.get(&cpu).copied());
             let trend = match (prev_temp.get(&cpu), temp) {
                 (Some(&p), Some(t)) if t > p + 0.5 => '+',
                 (Some(&p), Some(t)) if t < p - 0.5 => '-',

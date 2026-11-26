@@ -24,8 +24,11 @@ against **musl libc** so the binary runs on any Linux machine.
   `temp*_max`) and from critical thermal-zone trip points; it falls back to
   100 °C when the hardware does not report one.
 * Per-core temperatures come from hwmon labels (`Core N` on coretemp /
-  k10temp / zenpower); when only a package sensor exists, its value is
-  shown for every CPU.
+  k10temp / zenpower). When only package-level sensors exist (IPMI
+  `CPU1 Temp` / `CPU2 Temp`, `Package id N`, thermal zones), the right
+  package temperature is shown for each CPU by matching `/proc/cpuinfo`
+  `physical id` — so on a two-socket machine each CPU shows its own
+  socket's temperature.
 * Clock speeds come from cpufreq sysfs; where that is missing (for example
   in a Xen domU), the nominal `cpu MHz` from `/proc/cpuinfo` is shown
   instead, and the below-max-speed (red) indicator is unavailable.
@@ -112,16 +115,36 @@ as a normal user.
 
 ## Running under Xen
 
-* **dom0: fully functional.** dom0 sees the physical CPUs, the cpufreq
-  interface (P-states) and the hwmon/thermal sensors, so temperatures,
-  clocks, throttling and physical CPU pinning all work. This is the right
-  place to run a hardware burn-in. (If cpufreq is missing in dom0, make
-  sure the Xen command line allows dom0 to drive P-states, e.g.
-  `cpufreq=dom0-kernel`, or let Xen manage them with `cpufreq=xen`.)
-* **domU: load generation only.** Guests have no access to temperature
-  MSRs and no virtual thermal device, so temperatures show `--` and the
-  colour coding is unavailable. There is also no cpufreq interface; the
-  nominal `cpu MHz` from `/proc/cpuinfo` is shown instead, and the
-  below-max-clock (red) indicator cannot work. `sched_setaffinity` only
-  pins vCPUs — the hypervisor decides which physical cores run them, and
-  only as many physical cores can be heated as the guest has vCPUs.
+**To burn-test the hardware itself, boot it bare-metal** (without Xen, e.g.
+a Debian 13 live/install image). That is the only configuration where
+moosacpu sees all logical CPUs with the real two-package topology,
+reads real clocks from cpufreq and real per-core temperatures from
+`coretemp`, and can pin workers to physical cores. Under Xen the
+temperature side is effectively unavailable:
+
+* **dom0: load test works, but CPU temperatures do not.** Xen hides the
+  `dts` CPUID flag from dom0 (check `/proc/cpuinfo` — `dts` is missing) and
+  filters the thermal MSRs, so the `coretemp` driver cannot attach. This is
+  deliberate: coretemp's model only makes sense when dom0 vCPUs map 1:1 to
+  physical CPUs, which Xen cannot guarantee. Without coretemp there is no
+  per-core temperature source, and server boards usually have no ACPI
+  thermal zones either (the BMC owns those sensors). Workarounds, in order
+  of preference:
+  1. **`xenpm get-core-temp`** — newer Xen versions can read core and
+     package temperatures through the hypervisor itself.
+  2. **BMC/IPMI sensors** — with `ipmi_si` loaded, dom0 gets hwmon inputs
+     labelled like `CPU1 Temp` / `CPU2 Temp`; moosacpu understands these
+     labels and shows the right package temperature for each CPU (matched
+     via `/proc/cpuinfo` `physical id`). Package-level only, not per-core.
+  3. `dom0-cpuid=...` may re-expose `dts` to dom0, but Xen still filters
+     the MSR accesses, so coretemp is not expected to work.
+* **dom0_max_vcpus=4 is a separate problem.** It does not cause the missing
+  temperatures, but it limits dom0 to 4 vCPUs with a *virtualised*
+  topology (your cpuinfo shows `siblings: 4, cpu cores: 4, physical id: 0`
+  for every CPU). moosacpu then only sees 4 CPUs and can only load-test 4
+  vCPUs — nowhere near the 56 logical CPUs of the two packages. If you must
+  run under Xen, drop the `dom0_max_vcpus` limit and add `dom0_vcpus_pin`
+  so dom0's vCPUs are pinned 1:1 to the physical CPUs.
+* **domU: load generation only.** No temperatures at all, no cpufreq
+  interface (the nominal `cpu MHz` is shown instead), and affinity only
+  pins vCPUs — the hypervisor decides which physical cores run them.
