@@ -632,16 +632,90 @@ fn read_u64(path: &str) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
-// Live thermal/power throttle status of one core from IA32_THERM_STATUS
-// (MSR 0x19C), read straight from /dev/cpu/N/msr. Needs the `msr` kernel
-// module (see ensure_msr_module below); falls back to sysfs counters
-// otherwise.
-fn read_msr_thermal(cpu: usize) -> Option<u64> {
+// Read a model-specific register straight from /dev/cpu/N/msr. Needs the
+// `msr` kernel module (see ensure_msr_module below); falls back to sysfs
+// counters otherwise.
+fn read_msr(cpu: usize, addr: u64) -> Option<u64> {
     use std::os::unix::fs::FileExt;
     let f = fs::File::open(format!("/dev/cpu/{cpu}/msr")).ok()?;
     let mut buf = [0u8; 8];
-    f.read_at(&mut buf, 0x19C).ok()?;
+    f.read_at(&mut buf, addr).ok()?;
     Some(u64::from_le_bytes(buf))
+}
+
+// Live thermal/power throttle status of one core from IA32_THERM_STATUS.
+fn read_msr_thermal(cpu: usize) -> Option<u64> {
+    read_msr(cpu, 0x19C)
+}
+
+// All-core turbo ceilings per instruction set, from the turbo ratio limit
+// MSRs. Bits 63:56 of each MSR hold the ratio for 8-or-more active cores
+// (i.e. the all-core ceiling on 14-core Xeons), in units of 100 MHz.
+//   IA32_TURBO_RATIO_LIMIT  (0x1AD): non-AVX
+//   IA32_TURBO_RATIO_LIMIT1 (0x1AE): AVX2
+//   IA32_TURBO_RATIO_LIMIT2 (0x1AF): AVX-512
+struct TurboCeilings {
+    non_avx: Option<f64>,
+    avx2: Option<f64>,
+    avx512: Option<f64>,
+}
+
+impl TurboCeilings {
+    fn for_level(&self, level: u8) -> Option<f64> {
+        match level {
+            2 => self.avx512,
+            1 => self.avx2,
+            _ => self.non_avx,
+        }
+    }
+}
+
+fn ratio_of(v: Option<u64>) -> Option<f64> {
+    let r = (v? >> 56) & 0xFF;
+    if (10..=100).contains(&r) {
+        Some(r as f64 / 10.0)
+    } else {
+        None
+    }
+}
+
+fn read_turbo_ceilings(cpu: usize) -> Option<TurboCeilings> {
+    let non_avx = ratio_of(read_msr(cpu, 0x1AD))?;
+    let max_level = max_isa_level();
+    let avx2 = if max_level >= 1 {
+        ratio_of(read_msr(cpu, 0x1AE))
+    } else {
+        None
+    };
+    let avx512 = if max_level >= 2 {
+        ratio_of(read_msr(cpu, 0x1AF))
+    } else {
+        None
+    };
+    Some(TurboCeilings {
+        non_avx: Some(non_avx),
+        avx2,
+        avx512,
+    })
+}
+
+// "Full tilt" threshold resolution: an explicit --red-above wins; otherwise
+// the per-ISA all-core turbo ceiling when the MSR could be read; otherwise
+// 90% of the maximum turbo clock.
+fn resolve_red_above(
+    forced: Option<f64>,
+    ceiling: Option<f64>,
+    max_speed: Option<f64>,
+) -> Option<f64> {
+    if forced.is_some() {
+        return forced;
+    }
+    match (ceiling, max_speed) {
+        (Some(c), Some(m)) => Some(c.min(m)),
+        (Some(c), None) => Some(c),
+        (None, Some(m)) => Some(m * 0.9),
+        (None, None) => None,
+    }
 }
 
 // Best-effort attempt to make the `msr` module available, so the live
@@ -1036,6 +1110,7 @@ struct UiState<'a> {
     dcpu: usize,
     tmax: Option<f64>,
     isa: &'a str,
+    tilt: &'a str,   // "tilt:2.9G" or "tilt:auto"
     status: &'a str,
 }
 
@@ -1052,7 +1127,7 @@ fn render(out: &mut impl Write, cells: &[Cell], ui: &UiState) {
     let mut s = String::new();
     s.push_str("\x1b[H");
     s.push_str(&format!(
-        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   isa:{}   {tmax_s}\x1b[K\n",
+        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   isa:{}   {}   {tmax_s}\x1b[K\n",
         cells.len(),
         if ui.running {
             format!("{RED}ON")
@@ -1062,6 +1137,7 @@ fn render(out: &mut impl Write, cells: &[Cell], ui: &UiState) {
         ui.burning,
         ui.dcpu,
         ui.isa,
+        ui.tilt,
     ));
     s.push_str(&format!(
         "{DIM}space: start/stop  q: quit  i: switch isa     temp: {GREEN}cool{RESET}{DIM} / {YELLOW}warm{RESET}{DIM} / {RED}hot{RESET}{DIM} (vs tmax)     trend: + heating, - cooling, = steady     speed: {GREEN}below base{RESET}{DIM}, {YELLOW}at/above base{RESET}{DIM}, {RED}full tilt{RESET}{DIM}     *: display cpu     throttle: T thermal, P power, I current, X cross, ! events{RESET}\x1b[K\n"
@@ -1323,6 +1399,7 @@ fn main() {
 
     let mut sensors: Sensors;
     let mut pwr = PwrState::new();
+    let mut ceilings: HashMap<usize, TurboCeilings> = HashMap::new();
     let mut prev_temp: HashMap<usize, f64> = HashMap::new();
     let mut peak_temp: HashMap<usize, f64> = HashMap::new();
     let mut pollfd = PollFd {
@@ -1375,6 +1452,27 @@ fn main() {
         let (throttle, throttle_mode) = sample_throttle(&mut pwr, &cpus);
         let status = build_status(&power, &throttle, throttle_mode);
 
+        let level = isa_level.load(Ordering::Relaxed);
+        // Probe the per-ISA all-core turbo ceilings once per CPU (the MSR
+        // only becomes readable after the msr module loads, so retry
+        // lazily until it works).
+        for &cpu in &cpus {
+            // Retry until the msr module becomes readable.
+            if let std::collections::hash_map::Entry::Vacant(e) = ceilings.entry(cpu) {
+                if let Some(c) = read_turbo_ceilings(cpu) {
+                    e.insert(c);
+                }
+            }
+        }
+        let tilt_ghz = ceilings
+            .values()
+            .filter_map(|c| c.for_level(level))
+            .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let tilt_s = match tilt_ghz {
+            Some(t) => format!("tilt:{t:.1}G"),
+            None => "tilt:auto".to_string(),
+        };
+
         let mut cells: Vec<Cell> = Vec::with_capacity(cpus.len());
         let cpuinfo = read_cpuinfo();
         for &cpu in &cpus {
@@ -1395,10 +1493,13 @@ fn main() {
                 .map(|khz| khz / 1_000_000.0)
                 .or_else(|| max_speed.and_then(|_| cpuinfo.ghz.get(&cpu).copied()))
                 .or_else(|| max_speed.map(|m| m * 0.7));
-            // "Full tilt": --red-above, else 90% of the max turbo clock.
-            let red_above = args
-                .red_above
-                .or_else(|| max_speed.map(|m| m * 0.9));
+            // "Full tilt": --red-above, else the per-ISA all-core turbo
+            // ceiling from the turbo ratio MSRs, else 90% of max turbo.
+            let red_above = resolve_red_above(
+                args.red_above,
+                ceilings.get(&cpu).and_then(|c| c.for_level(level)),
+                max_speed,
+            );
             let temp = sensors.temp_of(cpu, cpuinfo.pkg.get(&cpu).copied());
             let trend = match (prev_temp.get(&cpu), temp) {
                 (Some(&p), Some(t)) if t > p + 0.5 => '+',
@@ -1433,7 +1534,8 @@ fn main() {
             burning,
             dcpu,
             tmax,
-            isa: isa_label_for_level(isa_level.load(Ordering::Relaxed)),
+            isa: isa_label_for_level(level),
+            tilt: &tilt_s,
             status: &status,
         };
         render(&mut out, &cells, &ui);
@@ -1570,5 +1672,46 @@ mod tests {
         assert_eq!(speed_color(2.6, None, Some(3.3)), None);
         assert_eq!(speed_color(3.3, None, Some(3.3)), Some(RED));
         assert_eq!(speed_color(3.7, None, Some(3.3)), Some(RED));
+    }
+
+    #[test]
+    fn turbo_ratio_parsing() {
+        // all-core ratio 29 (bits 63:56) -> 2.9 GHz
+        assert_eq!(ratio_of(Some(29 << 56)), Some(2.9));
+        // ratio 37 -> 3.7 GHz
+        assert_eq!(ratio_of(Some(37 << 56)), Some(3.7));
+        // out of range (0 or >100) -> None
+        assert_eq!(ratio_of(Some(0)), None);
+        assert_eq!(ratio_of(Some(0xFF << 56)), None);
+        assert_eq!(ratio_of(None), None);
+    }
+
+    #[test]
+    fn red_above_resolution() {
+        // explicit --red-above always wins
+        assert_eq!(resolve_red_above(Some(3.3), Some(2.9), Some(3.7)), Some(3.3));
+        // per-ISA ceiling preferred over the 90%-of-max fallback
+        assert_eq!(resolve_red_above(None, Some(2.9), Some(3.7)), Some(2.9));
+        // ceiling is capped at the max turbo clock
+        assert_eq!(resolve_red_above(None, Some(4.5), Some(3.7)), Some(3.7));
+        // ceiling only
+        assert_eq!(resolve_red_above(None, Some(2.9), None), Some(2.9));
+        // fallback: 90% of max
+        assert_eq!(resolve_red_above(None, None, Some(3.7)), Some(3.33));
+        // nothing known
+        assert_eq!(resolve_red_above(None, None, None), None);
+    }
+
+    #[test]
+    fn ceilings_per_level() {
+        let c = TurboCeilings {
+            non_avx: Some(2.9),
+            avx2: Some(2.6),
+            avx512: Some(2.2),
+        };
+        assert_eq!(c.for_level(0), Some(2.9));
+        assert_eq!(c.for_level(1), Some(2.6));
+        assert_eq!(c.for_level(2), Some(2.2));
+        assert_eq!(c.for_level(7), Some(2.9)); // unknown levels: non-AVX
     }
 }

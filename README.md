@@ -19,8 +19,13 @@ against **musl libc** so the binary runs on any Linux machine.
     falling or steady,
   * the clock **colour-coded against the CPU's real frequency limits**:
     **green** below the nominal base clock, **yellow** at/above base,
-    **red** at/above a "full tilt" threshold (default: 90% of the max
-    turbo clock, adjustable with `--red-above`),
+    **red** at/above a "full tilt" threshold. The threshold defaults to
+    the **all-core turbo ceiling of the currently selected ISA**, read
+    from the turbo ratio limit MSRs (`IA32_TURBO_RATIO_LIMIT` 0x1AD and
+    its AVX2/AVX-512 variants 0x1AE/0x1AF, bits 63:56) when MSR access
+    is available; otherwise 90% of the max turbo clock. The active
+    threshold is shown in the header as `tilt:…` and can be forced with
+    `--red-above`.
   * the temperature **colour-coded** (green / yellow / red) against the
     CPU's critical temperature, when one can be determined.
 * The critical temperature (`tmax`) is read from hwmon (`temp*_crit`,
@@ -53,7 +58,7 @@ against **musl libc** so the binary runs on any Linux machine.
   reason).
 
 ```
-moosacpu   cpus:16   load:ON   burning:15   display on CPU15*   isa:avx512   tmax:100°C
+moosacpu   cpus:16   load:ON   burning:15   display on CPU15*   isa:avx512   tilt:2.2G   tmax:100°C
 space: start/stop  q: quit  i: switch isa     temp: cool / warm / hot (vs tmax)     trend: + heating, - cooling, = steady     speed: below base, at/above base, full tilt     *: display cpu
 power: pkg0 141W/145W  pkg1 138W/145W
 
@@ -107,9 +112,11 @@ Options:
            (default: the best the CPU supports). Useful for comparing
            clock behaviour between vector widths.
 --red-above G
-           show clock speeds at or above G GHz in red (default: 90%
-           of the maximum turbo clock). Below the nominal base clock
-           is green, between base and the threshold yellow.
+           show clock speeds at or above G GHz in red. Default: the
+           all-core turbo ceiling of the current ISA (from the turbo
+           ratio MSRs when readable), else 90% of the max turbo clock.
+           Below the nominal base clock is green, between base and
+           the threshold yellow.
 -h, --help show help
 ```
 
