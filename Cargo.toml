@@ -1,0 +1,14 @@
+[package]
+name = "moosacpu"
+version = "0.1.0"
+edition = "2021"
+description = "CPU heat load-tester with a top-like per-CPU display (zero dependencies, musl-static)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
