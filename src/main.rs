@@ -21,9 +21,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 // ------------------------------------------------------------------ FFI ----
 
@@ -504,17 +505,47 @@ enum Kernel {
     Scalar,
 }
 
+// Burner ISA levels, shared with the workers through an AtomicU8:
+// 0 = scalar, 1 = avx2, 2 = avx512. 'i' cycles through the supported ones.
 #[cfg(target_arch = "x86_64")]
-fn pick_kernel() -> Kernel {
+fn max_isa_level() -> u8 {
     if std::arch::is_x86_feature_detected!("avx512f") {
-        Kernel::Avx512
+        2
     } else if std::arch::is_x86_feature_detected!("avx2")
         && std::arch::is_x86_feature_detected!("fma")
     {
-        Kernel::Avx2
+        1
     } else {
-        Kernel::Scalar
+        0
     }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn max_isa_level() -> u8 {
+    0
+}
+
+#[cfg(target_arch = "x86_64")]
+fn kernel_from_level(level: u8) -> Kernel {
+    match level {
+        2 => Kernel::Avx512,
+        1 => Kernel::Avx2,
+        _ => Kernel::Scalar,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn isa_label_for_level(level: u8) -> &'static str {
+    match level {
+        2 => "avx512",
+        1 => "avx2",
+        _ => "scalar",
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn isa_label_for_level(_level: u8) -> &'static str {
+    "scalar"
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -537,42 +568,276 @@ fn run_kernel() {
     std::hint::black_box(burn_scalar(4_000_000));
 }
 
-#[cfg(target_arch = "x86_64")]
-fn kernel_from_arg(s: Option<&str>) -> Kernel {
-    match s {
-        Some("avx512") => Kernel::Avx512,
-        Some("avx2") => Kernel::Avx2,
-        Some("scalar") => Kernel::Scalar,
-        _ => pick_kernel(),
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn kernel_label(k: Kernel) -> &'static str {
-    match k {
-        Kernel::Avx512 => "avx512",
-        Kernel::Avx2 => "avx2",
-        Kernel::Scalar => "scalar",
-    }
-}
-
-fn worker(cpu: usize, running: Arc<AtomicBool>, isa: Option<String>) {
+fn worker(cpu: usize, running: Arc<AtomicBool>, isa_level: Arc<AtomicU8>) {
     if !pin_to_cpu(cpu) {
         eprintln!("moosacpu: warning: could not pin worker to CPU {cpu}");
     }
-    #[cfg(target_arch = "x86_64")]
-    let kernel = kernel_from_arg(isa.as_deref());
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = &isa;
     loop {
         while running.load(Ordering::Relaxed) {
+            // The ISA level can be switched from the display at any time.
             #[cfg(target_arch = "x86_64")]
-            run_kernel(kernel);
+            run_kernel(kernel_from_level(isa_level.load(Ordering::Relaxed)));
             #[cfg(not(target_arch = "x86_64"))]
-            run_kernel();
+            {
+                let _ = &isa_level;
+                run_kernel();
+            }
             burn_int_mem(128);
         }
         thread::park();
+    }
+}
+
+// ---------------------------------------------------- power & throttling ----
+
+// Per-CPU throttle state in the last sample.
+#[derive(Clone, Copy, Default)]
+struct ThrottleInfo {
+    thermal: bool,
+    power: bool,
+    current: bool,
+    cross: bool,
+    events: bool, // sysfs event counters ticked (fallback when no MSR access)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ThrottleMode {
+    Msr,      // live status from IA32_THERM_STATUS
+    Counters, // event deltas from thermal_throttle sysfs counters
+}
+
+struct Rapl {
+    last_uj: f64,
+    max_uj: f64,
+}
+
+struct PwrState {
+    last_tick: Instant,
+    rapl: HashMap<usize, Rapl>,
+    counters: HashMap<usize, [u64; 4]>,
+}
+
+impl PwrState {
+    fn new() -> Self {
+        Self {
+            last_tick: Instant::now(),
+            rapl: HashMap::new(),
+            counters: HashMap::new(),
+        }
+    }
+}
+
+fn read_u64(path: &str) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+// Live thermal/power throttle status of one core from IA32_THERM_STATUS
+// (MSR 0x19C), read straight from /dev/cpu/N/msr. Needs root + the `msr`
+// kernel module; falls back to sysfs counters otherwise.
+fn read_msr_thermal(cpu: usize) -> Option<u64> {
+    use std::os::unix::fs::FileExt;
+    let f = fs::File::open(format!("/dev/cpu/{cpu}/msr")).ok()?;
+    let mut buf = [0u8; 8];
+    f.read_at(&mut buf, 0x19C).ok()?;
+    Some(u64::from_le_bytes(buf))
+}
+
+// RAPL package zones: (zone index, PL1 power limit in watts if readable).
+fn rapl_zones() -> Vec<(usize, Option<f64>)> {
+    let mut zones = Vec::new();
+    let Ok(dir) = fs::read_dir("/sys/class/powercap") else {
+        return zones;
+    };
+    for entry in dir.flatten() {
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = fname.strip_prefix("intel-rapl:") else {
+            continue;
+        };
+        let Ok(idx) = rest.parse::<usize>() else {
+            continue; // skips intel-rapl:N:M sub-zones (e.g. dram)
+        };
+        let base = entry.path();
+        let name = fs::read_to_string(base.join("name")).unwrap_or_default();
+        if !name.trim().starts_with("package") {
+            continue;
+        }
+        let limit =
+            read_f64(base.join("constraint_0_power_limit_uw").to_str().unwrap_or_default())
+                .map(|uw| uw / 1_000_000.0);
+        zones.push((idx, limit));
+    }
+    zones.sort_unstable_by_key(|&(idx, _)| idx);
+    zones
+}
+
+// Package power draw in watts: delta of the RAPL energy counter over the
+// time since the previous sample.
+fn sample_power(state: &mut PwrState) -> Vec<(usize, f64, Option<f64>)> {
+    let mut out = Vec::new();
+    let now = Instant::now();
+    let dt = now.duration_since(state.last_tick).as_secs_f64();
+    state.last_tick = now;
+    if dt < 0.05 {
+        return out;
+    }
+    for (idx, limit) in rapl_zones() {
+        let base = format!("/sys/class/powercap/intel-rapl:{idx}");
+        let Some(e_new) = read_f64(&format!("{base}/energy_uj")) else {
+            continue;
+        };
+        let max_range = state
+            .rapl
+            .get(&idx)
+            .map(|r| r.max_uj)
+            .filter(|&m| m > 0.0)
+            .unwrap_or_else(|| {
+                read_f64(&format!("{base}/max_energy_range_uj")).unwrap_or(0.0)
+            });
+        if let Some(prev) = state.rapl.get(&idx) {
+            let mut e = e_new;
+            if e < prev.last_uj {
+                e += prev.max_uj.max(max_range); // counter wrapped around
+            }
+            if e >= prev.last_uj {
+                out.push((idx, (e - prev.last_uj) / 1_000_000.0 / dt, limit));
+            }
+        }
+        state.rapl.insert(
+            idx,
+            Rapl {
+                last_uj: e_new,
+                max_uj: max_range,
+            },
+        );
+    }
+    out
+}
+
+// sysfs per-CPU throttle event counters: (file, kind) where kinds 0..1 are
+// thermal reasons and 2..3 are power-limit reasons.
+const THROTTLE_COUNTER_FILES: [&str; 4] = [
+    "core_throttle_count",
+    "package_throttle_count",
+    "package_power_limit_count",
+    "core_power_limit_count",
+];
+
+fn sample_throttle(
+    state: &mut PwrState,
+    cpus: &[usize],
+) -> (HashMap<usize, ThrottleInfo>, Option<ThrottleMode>) {
+    let mut out = HashMap::new();
+
+    // Prefer live MSR status when the kernel lets us read it.
+    let mut any_msr = false;
+    for &cpu in cpus {
+        if let Some(v) = read_msr_thermal(cpu) {
+            any_msr = true;
+            out.insert(
+                cpu,
+                ThrottleInfo {
+                    thermal: v & 0x155 != 0,   // bits 0,2,4,6,8
+                    power: v & 0x400 != 0,     // bit 10: power limitation
+                    current: v & 0x1000 != 0,  // bit 12: current limitation
+                    cross: v & 0x4000 != 0,    // bit 14: cross-domain limit
+                    events: false,
+                },
+            );
+        }
+    }
+    if any_msr {
+        return (out, Some(ThrottleMode::Msr));
+    }
+
+    // Fallback: deltas of the thermal_throttle counters since last sample.
+    for &cpu in cpus {
+        let base = format!("/sys/devices/system/cpu/cpu{cpu}/thermal_throttle");
+        let prev = state.counters.get(&cpu).copied().unwrap_or([0; 4]);
+        let mut cur = [0u64; 4];
+        let mut any_file = false;
+        for (i, file) in THROTTLE_COUNTER_FILES.iter().enumerate() {
+            if let Some(v) = read_u64(&format!("{base}/{file}")) {
+                any_file = true;
+                cur[i] = v;
+            }
+        }
+        if !any_file {
+            continue;
+        }
+        let thermal = cur[0].saturating_sub(prev[0]) + cur[1].saturating_sub(prev[1]);
+        let power = cur[2].saturating_sub(prev[2]) + cur[3].saturating_sub(prev[3]);
+        state.counters.insert(cpu, cur);
+        out.insert(
+            cpu,
+            ThrottleInfo {
+                thermal: thermal > 0,
+                power: power > 0,
+                current: false,
+                cross: false,
+                events: thermal + power > 0,
+            },
+        );
+    }
+    let mode = if out.is_empty() {
+        None
+    } else {
+        Some(ThrottleMode::Counters)
+    };
+    (out, mode)
+}
+
+// One-line summary for the display: per-package power (vs. PL1 limit) and
+// aggregate throttle reasons.
+fn build_status(
+    power: &[(usize, f64, Option<f64>)],
+    codes: &HashMap<usize, ThrottleInfo>,
+    mode: Option<ThrottleMode>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if !power.is_empty() {
+        let pkgs: Vec<String> = power
+            .iter()
+            .map(|(idx, w, limit)| match limit {
+                Some(l) if *w >= l * 0.98 => format!("{RED}pkg{idx} {w:.0}W/{l:.0}W{RESET}"),
+                Some(l) => format!("pkg{idx} {w:.0}W/{l:.0}W"),
+                None => format!("pkg{idx} {w:.0}W"),
+            })
+            .collect();
+        parts.push(format!("power: {}", pkgs.join("  ")));
+    }
+    match mode {
+        Some(ThrottleMode::Msr) => {
+            let (mut t, mut p, mut i, mut x) = (0usize, 0usize, 0usize, 0usize);
+            for c in codes.values() {
+                t += c.thermal as usize;
+                p += c.power as usize;
+                i += c.current as usize;
+                x += c.cross as usize;
+            }
+            if t + p + i + x > 0 {
+                parts.push(format!(
+                    "throttling: {RED}T×{t}{RESET} {YELLOW}P×{p} I×{i} X×{x}{RESET}"
+                ));
+            }
+        }
+        Some(ThrottleMode::Counters) => {
+            let (mut t, mut p) = (0usize, 0usize);
+            for c in codes.values() {
+                t += c.thermal as usize;
+                p += c.power as usize;
+            }
+            if t + p > 0 {
+                parts.push(format!(
+                    "{YELLOW}throttle events: thermal×{t}  power×{p}{RESET}"
+                ));
+            }
+        }
+        None => {}
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("{DIM}{}{RESET}", parts.join("    ")))
     }
 }
 
@@ -596,6 +861,7 @@ struct Cell {
     max_speed: Option<f64>,
     temp: Option<f64>,
     trend: char,
+    throttle: ThrottleInfo,
 }
 
 fn temp_color(t: f64, tmax: f64) -> &'static str {
@@ -673,7 +939,26 @@ fn cell_lines(cell: &Cell, tmax: Option<f64>) -> (String, String) {
                     '=' => format!("{DIM}={RESET}"),
                     _ => format!("{DIM}?{RESET}"),
                 };
-                format!("{c}{t:>3.0}°C{RESET} {tr}")
+                // Throttle reason codes: T thermal, P power, I current,
+                // X cross-domain (MSR), or ! when the sysfs event counters
+                // ticked and no MSR status is available.
+                let mut codes = String::new();
+                if cell.throttle.thermal {
+                    codes.push_str(&format!("{RED}T{RESET}"));
+                }
+                if cell.throttle.power {
+                    codes.push_str(&format!("{YELLOW}P{RESET}"));
+                }
+                if cell.throttle.current {
+                    codes.push_str(&format!("{YELLOW}I{RESET}"));
+                }
+                if cell.throttle.cross {
+                    codes.push_str(&format!("{YELLOW}X{RESET}"));
+                }
+                if codes.is_empty() && cell.throttle.events {
+                    codes.push_str(&format!("{YELLOW}!{RESET}"));
+                }
+                format!("{c}{t:>3.0}°C{RESET} {tr}{codes}")
             }
             None => format!("{DIM}  --°C{RESET}"),
         }
@@ -698,20 +983,21 @@ fn term_width() -> usize {
     }
 }
 
-fn render(
-    out: &mut impl Write,
-    cells: &[Cell],
+struct UiState<'a> {
     running: bool,
     burning: usize,
     dcpu: usize,
     tmax: Option<f64>,
-    isa: &str,
-) {
+    isa: &'a str,
+    status: Option<&'a str>,
+}
+
+fn render(out: &mut impl Write, cells: &[Cell], ui: &UiState) {
     let width = term_width();
     let ncols = (width / CELL_W).clamp(1, 8);
     let nrows = cells.len().div_ceil(ncols);
 
-    let tmax_s = match tmax {
+    let tmax_s = match ui.tmax {
         Some(t) => format!("tmax:{t:.0}°C"),
         None => format!("{DIM}tmax:n/a (no CPU temp sensors){RESET}"),
     };
@@ -719,26 +1005,31 @@ fn render(
     let mut s = String::new();
     s.push_str("\x1b[H");
     s.push_str(&format!(
-        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   isa:{isa}   {tmax_s}\n",
+        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   isa:{}   {tmax_s}\n",
         cells.len(),
-        if running {
+        if ui.running {
             format!("{RED}ON")
         } else {
             format!("{GREEN}off")
         },
-        burning,
-        dcpu,
+        ui.burning,
+        ui.dcpu,
+        ui.isa,
     ));
     s.push_str(&format!(
-        "{DIM}space: start/stop  q: quit     temp: {GREEN}cool{RESET}{DIM} / {YELLOW}warm{RESET}{DIM} / {RED}hot{RESET}{DIM} (vs tmax)     trend: + heating, - cooling, = steady     red speed: below max     *: display cpu{RESET}\n"
+        "{DIM}space: start/stop  q: quit  i: switch isa     temp: {GREEN}cool{RESET}{DIM} / {YELLOW}warm{RESET}{DIM} / {RED}hot{RESET}{DIM} (vs tmax)     trend: + heating, - cooling, = steady     red speed: below max     *: display cpu     throttle: T thermal, P power, I current, X cross, ! events{RESET}\n"
     ));
+    if let Some(status) = ui.status {
+        s.push_str(status);
+        s.push('\n');
+    }
     for r in 0..nrows {
         let mut line1 = String::new();
         let mut line2 = String::new();
         for c in 0..ncols {
             let idx = r * ncols + c;
             if idx < cells.len() {
-                let (l1, l2) = cell_lines(&cells[idx], tmax);
+                let (l1, l2) = cell_lines(&cells[idx], ui.tmax);
                 line1.push_str(&pad_to(&l1, CELL_W));
                 line2.push_str(&pad_to(&l2, CELL_W));
             } else {
@@ -815,6 +1106,8 @@ options:
 
 keys:
   space      start / stop the load test (the load is off at startup)
+  i          cycle the burner ISA: scalar -> avx2 -> avx512 -> scalar
+             (only through ISAs the CPU supports)
   q, Ctrl-C  quit"
     );
 }
@@ -920,20 +1213,26 @@ fn main() {
     // The load test only starts once space is pressed.
     let running = Arc::new(AtomicBool::new(false));
 
-    // Burner ISA: forced via --isa, otherwise the best the CPU supports.
+    // Burner ISA level, shared with the workers and switchable at runtime
+    // with 'i'. 0 = scalar, 1 = avx2, 2 = avx512.
     #[cfg(target_arch = "x86_64")]
-    let isa_label: &str = match args.isa.as_deref() {
-        Some(s) => s,
-        None => kernel_label(kernel_from_arg(None)),
-    };
+    let max_level = max_isa_level();
     #[cfg(not(target_arch = "x86_64"))]
-    let isa_label: &str = match args.isa.as_deref() {
-        None | Some("scalar") => "scalar",
-        Some(other) => {
+    let max_level = 0u8;
+    #[cfg(not(target_arch = "x86_64"))]
+    if let Some(other) = args.isa.as_deref() {
+        if other != "scalar" {
             eprintln!("moosacpu: --isa {other} is not supported on this architecture");
             std::process::exit(2);
         }
-    };
+    }
+    let initial_level: u8 = match args.isa.as_deref() {
+        Some("avx512") => 2,
+        Some("avx2") => 1,
+        _ => max_level, // default: the best the CPU supports
+    }
+    .min(max_level);
+    let isa_level = Arc::new(AtomicU8::new(initial_level));
 
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     for &cpu in &cpus {
@@ -941,16 +1240,17 @@ fn main() {
             continue;
         }
         let r = Arc::clone(&running);
-        let isa = args.isa.clone();
+        let il = Arc::clone(&isa_level);
         let h = thread::Builder::new()
             .name(format!("moosacpu-burn-{cpu}"))
-            .spawn(move || worker(cpu, r, isa))
+            .spawn(move || worker(cpu, r, il))
             .expect("failed to spawn worker thread");
         workers.push(h);
     }
     let burning = workers.len();
 
     let mut sensors: Sensors;
+    let mut pwr = PwrState::new();
     let mut prev_temp: HashMap<usize, f64> = HashMap::new();
     let mut peak_temp: HashMap<usize, f64> = HashMap::new();
     let mut pollfd = PollFd {
@@ -978,6 +1278,11 @@ fn main() {
             for &k in &buf[..n as usize] {
                 match k {
                     b' ' => toggle(&running, &workers),
+                    b'i' | b'I' => {
+                        // cycle scalar -> avx2 -> avx512 -> scalar
+                        let l = isa_level.load(Ordering::Relaxed);
+                        isa_level.store((l + 1) % (max_level + 1), Ordering::Relaxed);
+                    }
                     b'q' | b'Q' | 0x03 => quit = true,
                     _ => {}
                 }
@@ -992,6 +1297,11 @@ fn main() {
 
         sensors = collect_sensors();
         let tmax = sensors.tmax();
+
+        // Power (RAPL) and throttle sampling, once per second.
+        let power = sample_power(&mut pwr);
+        let (throttle, throttle_mode) = sample_throttle(&mut pwr, &cpus);
+        let status = build_status(&power, &throttle, throttle_mode);
 
         let mut cells: Vec<Cell> = Vec::with_capacity(cpus.len());
         let cpuinfo = read_cpuinfo();
@@ -1029,18 +1339,19 @@ fn main() {
                 max_speed,
                 temp,
                 trend,
+                throttle: throttle.get(&cpu).copied().unwrap_or_default(),
             });
         }
 
-        render(
-            &mut out,
-            &cells,
-            running.load(Ordering::Relaxed),
+        let ui = UiState {
+            running: running.load(Ordering::Relaxed),
             burning,
             dcpu,
             tmax,
-            isa_label,
-        );
+            isa: isa_label_for_level(isa_level.load(Ordering::Relaxed)),
+            status: status.as_deref(),
+        };
+        render(&mut out, &cells, &ui);
         let _ = out.flush();
     }
 
@@ -1061,5 +1372,95 @@ fn main() {
             print!("cpu{c}={t:.0}°C");
         }
         println!();
+    }
+}
+
+// ------------------------------------------------------------------ tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::new();
+        let b = s.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == 0x1b && i + 1 < b.len() && b[i + 1] == b'[' {
+                i += 2;
+                while i < b.len() && !(0x40..=0x7e).contains(&b[i]) {
+                    i += 1;
+                }
+                i += 1;
+            } else {
+                let ch = s[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn status_power_line() {
+        let power = vec![(0, 141.2, Some(145.0)), (1, 138.0, Some(145.0))];
+        let s = build_status(&power, &HashMap::new(), None).unwrap();
+        let plain = strip_ansi(&s);
+        assert!(plain.contains("power: pkg0 141W/145W  pkg1 138W/145W"), "{plain}");
+    }
+
+    #[test]
+    fn status_power_at_limit_is_red() {
+        let power = vec![(0, 145.0, Some(145.0))];
+        let s = build_status(&power, &HashMap::new(), None).unwrap();
+        let plain = strip_ansi(&s);
+        assert!(plain.contains("pkg0 145W/145W"), "{plain}");
+        assert!(s.contains(RED), "limit colour missing: {s}");
+    }
+
+    #[test]
+    fn status_msr_throttle() {
+        let mut codes = HashMap::new();
+        codes.insert(0, ThrottleInfo { thermal: true, ..Default::default() });
+        codes.insert(1, ThrottleInfo { power: true, ..Default::default() });
+        codes.insert(2, ThrottleInfo { current: true, cross: true, ..Default::default() });
+        let s = build_status(&[], &codes, Some(ThrottleMode::Msr)).unwrap();
+        let plain = strip_ansi(&s);
+        assert!(plain.contains("throttling: T×1 P×1 I×1 X×1"), "{plain}");
+    }
+
+    #[test]
+    fn status_counters_throttle() {
+        let mut codes = HashMap::new();
+        codes.insert(3, ThrottleInfo { thermal: true, events: true, ..Default::default() });
+        codes.insert(4, ThrottleInfo { power: true, events: true, ..Default::default() });
+        let s = build_status(&[], &codes, Some(ThrottleMode::Counters)).unwrap();
+        let plain = strip_ansi(&s);
+        assert!(plain.contains("throttle events: thermal×1  power×1"), "{plain}");
+    }
+
+    #[test]
+    fn status_none() {
+        assert!(build_status(&[], &HashMap::new(), None).is_none());
+    }
+
+    #[test]
+    fn parse_pkg_labels() {
+        let mut anon = 0usize;
+        assert_eq!(parse_pkg_label("Package id 0", &mut anon), Some(0));
+        assert_eq!(parse_pkg_label("Package id 1", &mut anon), Some(1));
+        assert_eq!(parse_pkg_label("CPU1 Temp", &mut anon), Some(0));
+        assert_eq!(parse_pkg_label("CPU 2 Temp", &mut anon), Some(1));
+        assert_eq!(parse_pkg_label("Tctl", &mut anon), Some(0));
+        assert_eq!(parse_pkg_label("Tctl", &mut anon), Some(1)); // anon counter advances
+        assert_eq!(parse_pkg_label("Core 3", &mut anon), None);
+    }
+
+    #[test]
+    fn core_labels() {
+        assert_eq!(parse_core_label("Core 0"), Some(0));
+        assert_eq!(parse_core_label("Core 27"), Some(27));
+        assert_eq!(parse_core_label("Package id 0"), None);
+        assert_eq!(parse_core_label("CPU1 Temp"), None);
     }
 }

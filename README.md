@@ -33,8 +33,19 @@ against **musl libc** so the binary runs on any Linux machine.
   in a Xen domU), the nominal `cpu MHz` from `/proc/cpuinfo` is shown
   instead, and the below-max-speed (red) indicator is unavailable.
 * **space** starts/stops the load test from the display — the load is **off
-  at startup** and only begins after space is pressed; **q** or **Ctrl-C**
-  quits and prints the peak temperature reached per CPU.
+  at startup** and only begins after space is pressed; **i** cycles the
+  burner ISA (scalar → avx2 → avx512, only through ISAs the CPU supports);
+  **q** or **Ctrl-C** quits and prints the peak temperature reached per CPU.
+* **Power and throttling indicators.** Package power draw is computed from
+  the RAPL energy counters (`/sys/class/powercap/intel-rapl`) and shown
+  with the PL1 power limit, per package. Throttling reasons are read per
+  CPU from `IA32_THERM_STATUS` (MSR 0x19C via `/dev/cpu/N/msr`; needs root
+  and the `msr` kernel module) and shown in the grid as **T** thermal,
+  **P** power limit, **I** current limit, **X** cross-domain, with a
+  summary line of how many CPUs throttle for which reason. Without MSR
+  access, the `thermal_throttle` sysfs event counters are used instead
+  (**!** marks CPUs with throttle events, `thermal×N` / `power×N` counts
+  them by reason).
 
 ```
 moosacpu   cpus:16   load:ON   burning:15   display on CPU15*   tmax:100°C
@@ -96,6 +107,7 @@ Keys:
 
 ```
 space      start / stop the load test (the load is off at startup)
+i          cycle the burner ISA: scalar -> avx2 -> avx512 -> scalar
 q, Ctrl-C  quit
 ```
 
@@ -117,9 +129,11 @@ as a normal user.
   while moosacpu burns AVX-512 is normal, not throttling: the red "below
   max clock" indicator will be lit the whole time. To tell design
   behaviour apart from real thermal/power throttling, compare runs with
-  `--isa scalar`, `--isa avx2` and `--isa avx512`, and watch the
-  temperatures and power (`turbostat` shows `PkgWatt` vs. the TDP power
-  limit, and coretemp shows the core temperatures).
+  `--isa scalar`, `--isa avx2` and `--isa avx512` (or press `i` to cycle),
+  and watch the temperatures and the new power/throttle indicators.
+* For live per-core throttle reasons, run as root with the MSR interface
+  available (`modprobe msr`); otherwise the sysfs event counters are used
+  and `!` marks CPUs with recent throttle events.
 * Offline CPUs are shown dimmed and are skipped by the load test.
 * On machines that expose only a package temperature sensor, every CPU
   shows the same package temperature.
