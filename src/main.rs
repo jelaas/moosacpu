@@ -135,21 +135,34 @@ fn read_f64(path: &str) -> Option<f64> {
 }
 
 // Xen domU (and other guests) expose no cpufreq sysfs, but /proc/cpuinfo
-// still reports the nominal "cpu MHz" and "physical id" per processor. Use
-// them as a fallback so the grid shows a speed instead of "--", and so
-// package-level temperatures (e.g. IPMI "CPU1 Temp") can be shown for the
-// CPUs of the right socket on multi-package machines. Note: the MHz value
-// is static in a guest, so the "below max clock" (red) indicator cannot
-// work there.
+// still reports "cpu MHz" and "physical id" per processor. "cpu MHz" is
+// used as a fallback so the grid shows a speed instead of "--" (note: it
+// reports the *current* frequency, which is static in a guest). The
+// "physical id" maps package-level temperatures (e.g. IPMI "CPU1 Temp")
+// to the CPUs of the right socket. The "model name" line ("... @ 2.60GHz")
+// carries the guaranteed base clock, used when cpufreq exposes no
+// base_frequency.
 struct Cpuinfo {
-    ghz: HashMap<usize, f64>,   // cpu -> nominal GHz (from "cpu MHz")
-    pkg: HashMap<usize, usize>, // cpu -> package index (from "physical id")
+    ghz: HashMap<usize, f64>,     // cpu -> current GHz (from "cpu MHz")
+    pkg: HashMap<usize, usize>,   // cpu -> package index (from "physical id")
+    nominal: HashMap<usize, f64>, // cpu -> base GHz (from "model name @ X GHz")
+}
+
+fn parse_model_name_ghz(model: &str) -> Option<f64> {
+    let at = model.find('@')?;
+    let rest = model[at + 1..].trim();
+    let digits: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    digits.parse().ok()
 }
 
 fn read_cpuinfo() -> Cpuinfo {
     let mut info = Cpuinfo {
         ghz: HashMap::new(),
         pkg: HashMap::new(),
+        nominal: HashMap::new(),
     };
     let Ok(text) = fs::read_to_string("/proc/cpuinfo") else {
         return info;
@@ -171,6 +184,11 @@ fn read_cpuinfo() -> Cpuinfo {
                 .and_then(|v| v.trim().parse::<usize>().ok());
             if let (Some(cpu), Some(pkg)) = (current, pkg) {
                 info.pkg.insert(cpu, pkg);
+            }
+        } else if let Some(rest) = line.strip_prefix("model name") {
+            let name = rest.split(':').nth(1).unwrap_or_default();
+            if let (Some(cpu), Some(ghz)) = (current, parse_model_name_ghz(name)) {
+                info.nominal.insert(cpu, ghz);
             }
         }
     }
@@ -697,6 +715,18 @@ fn read_turbo_ceilings(cpu: usize) -> Option<TurboCeilings> {
         avx2,
         avx512,
     })
+}
+
+// Nominal base clock resolution: the cpufreq base_frequency attribute
+// (PLATFORM_INFO MSR via intel_pstate/amd-pstate) first; otherwise the
+// guaranteed base clock from the "model name" ("... @ 2.60GHz"); otherwise
+// ~70% of the max turbo clock. The fallbacks are only used when real
+// cpufreq data exists, so guests (whose reported MHz is static) get no
+// colour coding.
+fn resolve_base(base_freq: Option<f64>, nominal: Option<f64>, max_speed: Option<f64>) -> Option<f64> {
+    base_freq
+        .or_else(|| max_speed.and(nominal))
+        .or_else(|| max_speed.map(|m| m * 0.7))
 }
 
 // "Full tilt" threshold resolution: an explicit --red-above wins; otherwise
@@ -1485,14 +1515,13 @@ fn main() {
             let max_speed = read_f64(&format!("{base}/cpuinfo_max_freq"))
                 .or_else(|| read_f64(&format!("{base}/scaling_max_freq")))
                 .map(|khz| khz / 1_000_000.0);
-            // Nominal base clock: intel_pstate/amd-pstate expose it, else
-            // the static "cpu MHz" from /proc/cpuinfo, else ~70% of max.
-            // Only derived from cpuinfo when real cpufreq data exists, so
-            // guests (where the MHz value is static) get no colour coding.
-            let base_speed = read_f64(&format!("{base}/base_frequency"))
-                .map(|khz| khz / 1_000_000.0)
-                .or_else(|| max_speed.and_then(|_| cpuinfo.ghz.get(&cpu).copied()))
-                .or_else(|| max_speed.map(|m| m * 0.7));
+            // Nominal base clock: cpufreq base_frequency, else the
+            // "model name @ X GHz" base, else ~70% of max.
+            let base_speed = resolve_base(
+                read_f64(&format!("{base}/base_frequency")).map(|khz| khz / 1_000_000.0),
+                cpuinfo.nominal.get(&cpu).copied(),
+                max_speed,
+            );
             // "Full tilt": --red-above, else the per-ISA all-core turbo
             // ceiling from the turbo ratio MSRs, else 90% of max turbo.
             let red_above = resolve_red_above(
@@ -1713,5 +1742,30 @@ mod tests {
         assert_eq!(c.for_level(1), Some(2.6));
         assert_eq!(c.for_level(2), Some(2.2));
         assert_eq!(c.for_level(7), Some(2.9)); // unknown levels: non-AVX
+    }
+
+    #[test]
+    fn model_name_parsing() {
+        assert_eq!(
+            parse_model_name_ghz("Intel(R) Xeon(R) Gold 6132 CPU @ 2.60GHz"),
+            Some(2.6)
+        );
+        assert_eq!(parse_model_name_ghz("AMD EPYC 7742 64-Core Processor"), None);
+        assert_eq!(parse_model_name_ghz("Intel(R) Core(TM) i7-10875H CPU @ 2.30GHz"), Some(2.3));
+        assert_eq!(parse_model_name_ghz("QEMU Virtual CPU version 2.5+"), None);
+    }
+
+    #[test]
+    fn base_resolution() {
+        // cpufreq base_frequency wins
+        assert_eq!(resolve_base(Some(2.6), Some(2.6), Some(3.7)), Some(2.6));
+        // model-name fallback only with real cpufreq data (max known)
+        assert_eq!(resolve_base(None, Some(2.6), Some(3.7)), Some(2.6));
+        // no max (e.g. domU): no base, no colour coding
+        assert_eq!(resolve_base(None, Some(2.6), None), None);
+        // last resort: 70% of max
+        assert_eq!(resolve_base(None, None, Some(3.7)), Some(2.59));
+        // nothing known
+        assert_eq!(resolve_base(None, None, None), None);
     }
 }
