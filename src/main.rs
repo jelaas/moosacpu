@@ -817,14 +817,17 @@ fn sample_throttle(
 }
 
 // One-line summary for the display: per-package power (vs. PL1 limit) and
-// aggregate throttle reasons.
+// aggregate throttle reasons. Always returns a line so the layout stays
+// stable; "power: n/a" when there is no RAPL data.
 fn build_status(
     power: &[(usize, f64, Option<f64>)],
     codes: &HashMap<usize, ThrottleInfo>,
     mode: Option<ThrottleMode>,
-) -> Option<String> {
+) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if !power.is_empty() {
+    if power.is_empty() {
+        parts.push("power: n/a".to_string());
+    } else {
         let pkgs: Vec<String> = power
             .iter()
             .map(|(idx, w, limit)| match limit {
@@ -864,11 +867,7 @@ fn build_status(
         }
         None => {}
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(format!("{DIM}{}{RESET}", parts.join("    ")))
-    }
+    format!("{DIM}{}{RESET}", parts.join("    "))
 }
 
 // ------------------------------------------------------------- display -----
@@ -1019,7 +1018,7 @@ struct UiState<'a> {
     dcpu: usize,
     tmax: Option<f64>,
     isa: &'a str,
-    status: Option<&'a str>,
+    status: &'a str,
 }
 
 fn render(out: &mut impl Write, cells: &[Cell], ui: &UiState) {
@@ -1035,7 +1034,7 @@ fn render(out: &mut impl Write, cells: &[Cell], ui: &UiState) {
     let mut s = String::new();
     s.push_str("\x1b[H");
     s.push_str(&format!(
-        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   isa:{}   {tmax_s}\n",
+        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   isa:{}   {tmax_s}\x1b[K\n",
         cells.len(),
         if ui.running {
             format!("{RED}ON")
@@ -1047,12 +1046,12 @@ fn render(out: &mut impl Write, cells: &[Cell], ui: &UiState) {
         ui.isa,
     ));
     s.push_str(&format!(
-        "{DIM}space: start/stop  q: quit  i: switch isa     temp: {GREEN}cool{RESET}{DIM} / {YELLOW}warm{RESET}{DIM} / {RED}hot{RESET}{DIM} (vs tmax)     trend: + heating, - cooling, = steady     red speed: below max     *: display cpu     throttle: T thermal, P power, I current, X cross, ! events{RESET}\n"
+        "{DIM}space: start/stop  q: quit  i: switch isa     temp: {GREEN}cool{RESET}{DIM} / {YELLOW}warm{RESET}{DIM} / {RED}hot{RESET}{DIM} (vs tmax)     trend: + heating, - cooling, = steady     red speed: below max     *: display cpu     throttle: T thermal, P power, I current, X cross, ! events{RESET}\x1b[K\n"
     ));
-    if let Some(status) = ui.status {
-        s.push_str(status);
-        s.push('\n');
-    }
+    // The status line is always shown (power: n/a when there is no data)
+    // so the layout never shifts between frames.
+    s.push_str(ui.status);
+    s.push_str("\x1b[K\n");
     for r in 0..nrows {
         let mut line1 = String::new();
         let mut line2 = String::new();
@@ -1068,9 +1067,9 @@ fn render(out: &mut impl Write, cells: &[Cell], ui: &UiState) {
             }
         }
         s.push_str(&line1);
-        s.push('\n');
+        s.push_str("\x1b[K\n");
         s.push_str(&line2);
-        s.push('\n');
+        s.push_str("\x1b[K\n");
     }
     s.push_str("\x1b[J");
     let _ = out.write_all(s.as_bytes());
@@ -1383,7 +1382,7 @@ fn main() {
             dcpu,
             tmax,
             isa: isa_label_for_level(isa_level.load(Ordering::Relaxed)),
-            status: status.as_deref(),
+            status: &status,
         };
         render(&mut out, &cells, &ui);
         let _ = out.flush();
@@ -1438,7 +1437,7 @@ mod tests {
     #[test]
     fn status_power_line() {
         let power = vec![(0, 141.2, Some(145.0)), (1, 138.0, Some(145.0))];
-        let s = build_status(&power, &HashMap::new(), None).unwrap();
+        let s = build_status(&power, &HashMap::new(), None);
         let plain = strip_ansi(&s);
         assert!(plain.contains("power: pkg0 141W/145W  pkg1 138W/145W"), "{plain}");
     }
@@ -1446,7 +1445,7 @@ mod tests {
     #[test]
     fn status_power_at_limit_is_red() {
         let power = vec![(0, 145.0, Some(145.0))];
-        let s = build_status(&power, &HashMap::new(), None).unwrap();
+        let s = build_status(&power, &HashMap::new(), None);
         let plain = strip_ansi(&s);
         assert!(plain.contains("pkg0 145W/145W"), "{plain}");
         assert!(s.contains(RED), "limit colour missing: {s}");
@@ -1458,7 +1457,7 @@ mod tests {
         codes.insert(0, ThrottleInfo { thermal: true, ..Default::default() });
         codes.insert(1, ThrottleInfo { power: true, ..Default::default() });
         codes.insert(2, ThrottleInfo { current: true, cross: true, ..Default::default() });
-        let s = build_status(&[], &codes, Some(ThrottleMode::Msr)).unwrap();
+        let s = build_status(&[], &codes, Some(ThrottleMode::Msr));
         let plain = strip_ansi(&s);
         assert!(plain.contains("throttling: T×1 P×1 I×1 X×1"), "{plain}");
     }
@@ -1468,14 +1467,17 @@ mod tests {
         let mut codes = HashMap::new();
         codes.insert(3, ThrottleInfo { thermal: true, events: true, ..Default::default() });
         codes.insert(4, ThrottleInfo { power: true, events: true, ..Default::default() });
-        let s = build_status(&[], &codes, Some(ThrottleMode::Counters)).unwrap();
+        let s = build_status(&[], &codes, Some(ThrottleMode::Counters));
         let plain = strip_ansi(&s);
         assert!(plain.contains("throttle events: thermal×1  power×1"), "{plain}");
     }
 
     #[test]
-    fn status_none() {
-        assert!(build_status(&[], &HashMap::new(), None).is_none());
+    fn status_always_shown() {
+        // No power data and no throttle info: the line still exists.
+        let s = build_status(&[], &HashMap::new(), None);
+        let plain = strip_ansi(&s);
+        assert!(plain.contains("power: n/a"), "{plain}");
     }
 
     #[test]
