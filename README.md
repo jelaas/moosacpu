@@ -86,6 +86,9 @@ Options:
 --cpu N    run the display on CPU N (default: highest-numbered CPU).
            N must not be 0 on multi-CPU systems: the display CPU is the
            only one not load-tested, and it must not be CPU 0.
+--isa K    burner instruction set: avx512, avx2 or scalar
+           (default: the best the CPU supports). Useful for comparing
+           clock behaviour between vector widths.
 -h, --help show help
 ```
 
@@ -105,6 +108,18 @@ as a normal user.
   to raise temperatures. Don't run it on machines with poor cooling, and
   watch the display — the red clock indicator shows thermal throttling and
   the red temperature colour shows you are approaching `tmax`.
+* **Server CPUs run below base clock under heavy vector loads by design.**
+  On Skylake-SP and later Xeons (and similar), the CPU has separate
+  "license" frequencies per instruction set: AVX-512 code runs below the
+  nominal base frequency, AVX-2 slightly less so, and only scalar loads
+  can reach the advertised max turbo — which itself is a *single-core*
+  frequency. So on such hardware, seeing clocks below the base frequency
+  while moosacpu burns AVX-512 is normal, not throttling: the red "below
+  max clock" indicator will be lit the whole time. To tell design
+  behaviour apart from real thermal/power throttling, compare runs with
+  `--isa scalar`, `--isa avx2` and `--isa avx512`, and watch the
+  temperatures and power (`turbostat` shows `PkgWatt` vs. the TDP power
+  limit, and coretemp shows the core temperatures).
 * Offline CPUs are shown dimmed and are skipped by the load test.
 * On machines that expose only a package temperature sensor, every CPU
   shows the same package temperature.

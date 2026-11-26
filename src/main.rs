@@ -537,12 +537,33 @@ fn run_kernel() {
     std::hint::black_box(burn_scalar(4_000_000));
 }
 
-fn worker(cpu: usize, running: Arc<AtomicBool>) {
+#[cfg(target_arch = "x86_64")]
+fn kernel_from_arg(s: Option<&str>) -> Kernel {
+    match s {
+        Some("avx512") => Kernel::Avx512,
+        Some("avx2") => Kernel::Avx2,
+        Some("scalar") => Kernel::Scalar,
+        _ => pick_kernel(),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn kernel_label(k: Kernel) -> &'static str {
+    match k {
+        Kernel::Avx512 => "avx512",
+        Kernel::Avx2 => "avx2",
+        Kernel::Scalar => "scalar",
+    }
+}
+
+fn worker(cpu: usize, running: Arc<AtomicBool>, isa: Option<String>) {
     if !pin_to_cpu(cpu) {
         eprintln!("moosacpu: warning: could not pin worker to CPU {cpu}");
     }
     #[cfg(target_arch = "x86_64")]
-    let kernel = pick_kernel();
+    let kernel = kernel_from_arg(isa.as_deref());
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = &isa;
     loop {
         while running.load(Ordering::Relaxed) {
             #[cfg(target_arch = "x86_64")]
@@ -684,6 +705,7 @@ fn render(
     burning: usize,
     dcpu: usize,
     tmax: Option<f64>,
+    isa: &str,
 ) {
     let width = term_width();
     let ncols = (width / CELL_W).clamp(1, 8);
@@ -697,7 +719,7 @@ fn render(
     let mut s = String::new();
     s.push_str("\x1b[H");
     s.push_str(&format!(
-        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   {tmax_s}\n",
+        "{BOLD}moosacpu{RESET}   cpus:{}   load:{}{RESET}   burning:{}   display on CPU{}*   isa:{isa}   {tmax_s}\n",
         cells.len(),
         if running {
             format!("{RED}ON")
@@ -771,6 +793,7 @@ fn restore_terminal(orig: Option<Termios>) {
 
 struct Args {
     display_cpu: Option<usize>,
+    isa: Option<String>, // forced burner instruction set: avx512 | avx2 | scalar
 }
 
 fn print_help() {
@@ -783,6 +806,11 @@ options:
   --cpu N    run the display on CPU N (default: highest-numbered CPU).
              N must not be 0 on systems with more than one CPU, so that
              CPU 0 always stays part of the load test.
+  --isa K    burner instruction set: avx512, avx2 or scalar
+             (default: avx512 if the CPU supports it, then avx2, then
+             scalar). Useful to compare clock behaviour: on Skylake-SP
+             and similar, AVX-512 code legitimately runs below the
+             processor base frequency.
   -h, --help show this help
 
 keys:
@@ -793,6 +821,7 @@ keys:
 
 fn parse_args() -> Args {
     let mut display_cpu: Option<usize> = None;
+    let mut isa: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -803,6 +832,16 @@ fn parse_args() -> Args {
                     Some(n) => display_cpu = Some(n),
                     None => {
                         eprintln!("moosacpu: --cpu needs a CPU number");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--isa" => {
+                i += 1;
+                match args.get(i).map(|v| v.to_lowercase()) {
+                    Some(s) if matches!(s.as_str(), "avx512" | "avx2" | "scalar") => isa = Some(s),
+                    _ => {
+                        eprintln!("moosacpu: --isa must be avx512, avx2 or scalar");
                         std::process::exit(2);
                     }
                 }
@@ -819,7 +858,7 @@ fn parse_args() -> Args {
         }
         i += 1;
     }
-    Args { display_cpu }
+    Args { display_cpu, isa }
 }
 
 fn resolve_display_cpu(arg: Option<usize>, cpus: &[usize]) -> usize {
@@ -880,15 +919,32 @@ fn main() {
 
     // The load test only starts once space is pressed.
     let running = Arc::new(AtomicBool::new(false));
+
+    // Burner ISA: forced via --isa, otherwise the best the CPU supports.
+    #[cfg(target_arch = "x86_64")]
+    let isa_label: &str = match args.isa.as_deref() {
+        Some(s) => s,
+        None => kernel_label(kernel_from_arg(None)),
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let isa_label: &str = match args.isa.as_deref() {
+        None | Some("scalar") => "scalar",
+        Some(other) => {
+            eprintln!("moosacpu: --isa {other} is not supported on this architecture");
+            std::process::exit(2);
+        }
+    };
+
     let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
     for &cpu in &cpus {
         if cpu == dcpu || !cpu_online(cpu) {
             continue;
         }
         let r = Arc::clone(&running);
+        let isa = args.isa.clone();
         let h = thread::Builder::new()
             .name(format!("moosacpu-burn-{cpu}"))
-            .spawn(move || worker(cpu, r))
+            .spawn(move || worker(cpu, r, isa))
             .expect("failed to spawn worker thread");
         workers.push(h);
     }
@@ -983,6 +1039,7 @@ fn main() {
             burning,
             dcpu,
             tmax,
+            isa_label,
         );
         let _ = out.flush();
     }
