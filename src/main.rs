@@ -887,10 +887,26 @@ struct Cell {
     online: bool,
     is_display: bool,
     speed: Option<f64>,
-    max_speed: Option<f64>,
+    base_speed: Option<f64>, // nominal (guaranteed) base clock, GHz
+    red_above: Option<f64>,  // speeds at/above this GHz are red
     temp: Option<f64>,
     trend: char,
     throttle: ThrottleInfo,
+}
+
+// Speed colour scheme (inverted from the old "below max = red"):
+//   green  below the nominal base clock (idle, or throttled below base —
+//          throttle codes T/P/I/X tell why)
+//   yellow at/above base (boost active)
+//   red    at/above the "full tilt" threshold (near max turbo)
+// No colour when the thresholds are unknown (e.g. a domU with no cpufreq).
+fn speed_color(speed: f64, base: Option<f64>, red_above: Option<f64>) -> Option<&'static str> {
+    match (base, red_above) {
+        (_, Some(r)) if speed >= r => Some(RED),
+        (Some(b), _) if speed >= b => Some(YELLOW),
+        (Some(_), _) => Some(GREEN),
+        _ => None,
+    }
 }
 
 fn temp_color(t: f64, tmax: f64) -> &'static str {
@@ -954,10 +970,12 @@ fn cell_lines(cell: &Cell, tmax: Option<f64>) -> (String, String) {
         l1.push_str(&format!("{DIM} off{RESET}"));
         format!("{DIM} ---{RESET}")
     } else {
-        match (cell.speed, cell.max_speed) {
-            (Some(s), Some(m)) if s < m * 0.97 => l1.push_str(&format!("{RED}{s:.1}GHz{RESET}")),
-            (Some(s), _) => l1.push_str(&format!("{s:.1}GHz")),
-            _ => l1.push_str(&format!("{DIM} --{RESET}")),
+        match cell.speed {
+            Some(s) => match speed_color(s, cell.base_speed, cell.red_above) {
+                Some(c) => l1.push_str(&format!("{c}{s:.1}GHz{RESET}")),
+                None => l1.push_str(&format!("{s:.1}GHz")),
+            },
+            None => l1.push_str(&format!("{DIM} --{RESET}")),
         }
         match cell.temp {
             Some(t) => {
@@ -1046,7 +1064,7 @@ fn render(out: &mut impl Write, cells: &[Cell], ui: &UiState) {
         ui.isa,
     ));
     s.push_str(&format!(
-        "{DIM}space: start/stop  q: quit  i: switch isa     temp: {GREEN}cool{RESET}{DIM} / {YELLOW}warm{RESET}{DIM} / {RED}hot{RESET}{DIM} (vs tmax)     trend: + heating, - cooling, = steady     red speed: below max     *: display cpu     throttle: T thermal, P power, I current, X cross, ! events{RESET}\x1b[K\n"
+        "{DIM}space: start/stop  q: quit  i: switch isa     temp: {GREEN}cool{RESET}{DIM} / {YELLOW}warm{RESET}{DIM} / {RED}hot{RESET}{DIM} (vs tmax)     trend: + heating, - cooling, = steady     speed: {GREEN}below base{RESET}{DIM}, {YELLOW}at/above base{RESET}{DIM}, {RED}full tilt{RESET}{DIM}     *: display cpu     throttle: T thermal, P power, I current, X cross, ! events{RESET}\x1b[K\n"
     ));
     // The status line is always shown (power: n/a when there is no data)
     // so the layout never shifts between frames.
@@ -1114,6 +1132,7 @@ fn restore_terminal(orig: Option<Termios>) {
 struct Args {
     display_cpu: Option<usize>,
     isa: Option<String>, // forced burner instruction set: avx512 | avx2 | scalar
+    red_above: Option<f64>, // speeds at/above this GHz are shown red
 }
 
 fn print_help() {
@@ -1131,6 +1150,11 @@ options:
              scalar). Useful to compare clock behaviour: on Skylake-SP
              and similar, AVX-512 code legitimately runs below the
              processor base frequency.
+  --red-above G
+             show clock speeds at or above G GHz in red
+             (default: 90% of the maximum turbo frequency).
+             Speeds below the processor base frequency are green,
+             between base and this threshold yellow.
   -h, --help show this help
 
 keys:
@@ -1144,6 +1168,7 @@ keys:
 fn parse_args() -> Args {
     let mut display_cpu: Option<usize> = None;
     let mut isa: Option<String> = None;
+    let mut red_above: Option<f64> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1168,6 +1193,16 @@ fn parse_args() -> Args {
                     }
                 }
             }
+            "--red-above" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
+                    Some(n) if n > 0.0 => red_above = Some(n),
+                    _ => {
+                        eprintln!("moosacpu: --red-above needs a frequency in GHz");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "-h" | "--help" => {
                 print_help();
                 std::process::exit(0);
@@ -1180,7 +1215,11 @@ fn parse_args() -> Args {
         }
         i += 1;
     }
-    Args { display_cpu, isa }
+    Args {
+        display_cpu,
+        isa,
+        red_above,
+    }
 }
 
 fn resolve_display_cpu(arg: Option<usize>, cpus: &[usize]) -> usize {
@@ -1348,6 +1387,18 @@ fn main() {
             let max_speed = read_f64(&format!("{base}/cpuinfo_max_freq"))
                 .or_else(|| read_f64(&format!("{base}/scaling_max_freq")))
                 .map(|khz| khz / 1_000_000.0);
+            // Nominal base clock: intel_pstate/amd-pstate expose it, else
+            // the static "cpu MHz" from /proc/cpuinfo, else ~70% of max.
+            // Only derived from cpuinfo when real cpufreq data exists, so
+            // guests (where the MHz value is static) get no colour coding.
+            let base_speed = read_f64(&format!("{base}/base_frequency"))
+                .map(|khz| khz / 1_000_000.0)
+                .or_else(|| max_speed.and_then(|_| cpuinfo.ghz.get(&cpu).copied()))
+                .or_else(|| max_speed.map(|m| m * 0.7));
+            // "Full tilt": --red-above, else 90% of the max turbo clock.
+            let red_above = args
+                .red_above
+                .or_else(|| max_speed.map(|m| m * 0.9));
             let temp = sensors.temp_of(cpu, cpuinfo.pkg.get(&cpu).copied());
             let trend = match (prev_temp.get(&cpu), temp) {
                 (Some(&p), Some(t)) if t > p + 0.5 => '+',
@@ -1369,7 +1420,8 @@ fn main() {
                 online,
                 is_display: cpu == dcpu,
                 speed,
-                max_speed,
+                base_speed,
+                red_above,
                 temp,
                 trend,
                 throttle: throttle.get(&cpu).copied().unwrap_or_default(),
@@ -1498,5 +1550,25 @@ mod tests {
         assert_eq!(parse_core_label("Core 27"), Some(27));
         assert_eq!(parse_core_label("Package id 0"), None);
         assert_eq!(parse_core_label("CPU1 Temp"), None);
+    }
+
+    #[test]
+    fn speed_colors() {
+        // base 2.6 GHz, red at 3.3 GHz
+        assert_eq!(speed_color(1.2, Some(2.6), Some(3.3)), Some(GREEN));
+        assert_eq!(speed_color(2.6, Some(2.6), Some(3.3)), Some(YELLOW));
+        assert_eq!(speed_color(3.0, Some(2.6), Some(3.3)), Some(YELLOW));
+        assert_eq!(speed_color(3.3, Some(2.6), Some(3.3)), Some(RED));
+        assert_eq!(speed_color(3.7, Some(2.6), Some(3.3)), Some(RED));
+    }
+
+    #[test]
+    fn speed_colors_no_thresholds() {
+        // Unknown base (e.g. domU with no cpufreq): no colour unless a
+        // --red-above threshold is exceeded.
+        assert_eq!(speed_color(2.6, None, None), None);
+        assert_eq!(speed_color(2.6, None, Some(3.3)), None);
+        assert_eq!(speed_color(3.3, None, Some(3.3)), Some(RED));
+        assert_eq!(speed_color(3.7, None, Some(3.3)), Some(RED));
     }
 }

@@ -17,7 +17,10 @@ against **musl libc** so the binary runs on any Linux machine.
   * temperature in **°C**,
   * a **+ / − / =** indicator showing whether the temperature is rising,
     falling or steady,
-  * the clock in **red** when the CPU is running below its maximum clock,
+  * the clock **colour-coded against the CPU's real frequency limits**:
+    **green** below the nominal base clock, **yellow** at/above base,
+    **red** at/above a "full tilt" threshold (default: 90% of the max
+    turbo clock, adjustable with `--red-above`),
   * the temperature **colour-coded** (green / yellow / red) against the
     CPU's critical temperature, when one can be determined.
 * The critical temperature (`tmax`) is read from hwmon (`temp*_crit`,
@@ -31,7 +34,8 @@ against **musl libc** so the binary runs on any Linux machine.
   socket's temperature.
 * Clock speeds come from cpufreq sysfs; where that is missing (for example
   in a Xen domU), the nominal `cpu MHz` from `/proc/cpuinfo` is shown
-  instead, and the below-max-speed (red) indicator is unavailable.
+  instead, and the speed colour coding is unavailable (the guest's MHz
+  value is static).
 * **space** starts/stops the load test from the display — the load is **off
   at startup** and only begins after space is pressed; **i** cycles the
   burner ISA (scalar → avx2 → avx512, only through ISAs the CPU supports);
@@ -49,8 +53,9 @@ against **musl libc** so the binary runs on any Linux machine.
   reason).
 
 ```
-moosacpu   cpus:16   load:ON   burning:15   display on CPU15*   tmax:100°C
-space: start/stop  q: quit     temp: cool / warm / hot (vs tmax)     trend: + heating, - cooling, = steady     red speed: below max     *: display cpu
+moosacpu   cpus:16   load:ON   burning:15   display on CPU15*   isa:avx512   tmax:100°C
+space: start/stop  q: quit  i: switch isa     temp: cool / warm / hot (vs tmax)     trend: + heating, - cooling, = steady     speed: below base, at/above base, full tilt     *: display cpu
+power: pkg0 141W/145W  pkg1 138W/145W
 
 CPU 0  4.8GHz   CPU 1  4.8GHz   CPU 2  4.8GHz   CPU 3  4.8GHz   CPU 4  4.8GHz
  96°C +         95°C +         94°C =         96°C +         93°C -
@@ -101,6 +106,10 @@ Options:
 --isa K    burner instruction set: avx512, avx2 or scalar
            (default: the best the CPU supports). Useful for comparing
            clock behaviour between vector widths.
+--red-above G
+           show clock speeds at or above G GHz in red (default: 90%
+           of the maximum turbo clock). Below the nominal base clock
+           is green, between base and the threshold yellow.
 -h, --help show help
 ```
 
@@ -119,19 +128,19 @@ as a normal user.
 
 * **This is a stress test.** It deliberately drives every core at full power
   to raise temperatures. Don't run it on machines with poor cooling, and
-  watch the display — the red clock indicator shows thermal throttling and
-  the red temperature colour shows you are approaching `tmax`.
+  watch the display — the red temperature colour shows you are approaching
+  `tmax`, and the throttle codes (T/P/I/X) plus a green (below-base) clock
+  tell you when the CPU is throttling and why.
 * **Server CPUs run below base clock under heavy vector loads by design.**
   On Skylake-SP and later Xeons (and similar), the CPU has separate
   "license" frequencies per instruction set: AVX-512 code runs below the
   nominal base frequency, AVX-2 slightly less so, and only scalar loads
   can reach the advertised max turbo — which itself is a *single-core*
-  frequency. So on such hardware, seeing clocks below the base frequency
-  while moosacpu burns AVX-512 is normal, not throttling: the red "below
-  max clock" indicator will be lit the whole time. To tell design
-  behaviour apart from real thermal/power throttling, compare runs with
-  `--isa scalar`, `--isa avx2` and `--isa avx512` (or press `i` to cycle),
-  and watch the temperatures and the new power/throttle indicators.
+  frequency. So on such hardware, an AVX-512 burn keeps the clocks green
+  (below base) the whole time without any throttling being active. To
+  tell design behaviour apart from real thermal/power throttling, compare
+  runs with `--isa scalar`, `--isa avx2` and `--isa avx512` (or press `i`
+  to cycle), and watch the temperatures and the power/throttle indicators.
 * For live per-core throttle reasons, run as root — the program then loads
   the `msr` module itself; otherwise (or if the module cannot be loaded)
   the sysfs event counters are used and `!` marks CPUs with recent
